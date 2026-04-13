@@ -1,0 +1,780 @@
+import React, { useState, useMemo } from 'react';
+import { 
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, Legend, ResponsiveContainer, 
+  PieChart, Pie, Cell 
+} from 'recharts';
+import { UploadCloud, Search, Users, Database, AlertCircle, FileText, Trash2, Calendar, RefreshCw, X, DollarSign, Filter } from 'lucide-react';
+
+export default function App() {
+  const [data, setData] = useState([]);
+  const [filesLoaded, setFilesLoaded] = useState([]);
+  const [searchNss, setSearchNss] = useState('');
+  const [isDragging, setIsDragging] = useState(false);
+  
+  const [showBases, setShowBases] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [selectedBaseFilter, setSelectedBaseFilter] = useState('Todas');
+  const [confirmDialog, setConfirmDialog] = useState({ isOpen: false, action: null, message: '' });
+
+  // Estados para los filtros cruzados (interactividad de gráficas)
+  const [filterBank, setFilterBank] = useState(null);
+  const [filterRejectionType, setFilterRejectionType] = useState(null);
+  const [filterService, setFilterService] = useState(null);
+  const [filterAmountRange, setFilterAmountRange] = useState(null);
+
+  const COLORS = ['#00529b', '#f5c000', '#e31837', '#00a3e0', '#6eb43f', '#f47b20', '#8a2be2', '#ff1493'];
+
+  // Función auxiliar para determinar el rango de un monto
+  const getAmountRange = (amount) => {
+    if (amount === undefined || amount === null) return null;
+    if (amount <= 1000) return '$0 a $1,000';
+    if (amount <= 5000) return '$1,001 a $5,000';
+    if (amount <= 10000) return '$5,001 a $10,000';
+    if (amount <= 20000) return '$10,001 a $20,000';
+    if (amount <= 50000) return '$20,001 a $50,000';
+    return 'Más de $50,000';
+  };
+
+  // Función robusta para parsear CSV y detectar montos
+  const parseCSV = (text, fileName) => {
+    const lines = text.split(/\r?\n/);
+    if (lines.length === 0) return [];
+
+    const splitCsv = (str) => {
+      const regex = /(?:,"|^")(""|[\s\S]*?)(?=",|"$)|(?:,(?!")|^)([^,]*)/g;
+      let matches = [];
+      let match;
+      while ((match = regex.exec(str)) !== null) {
+        if (match[1] !== undefined) matches.push(match[1].replace(/""/g, '"'));
+        else matches.push(match[2]);
+      }
+      return matches;
+    };
+
+    const rawHeaders = splitCsv(lines[0]);
+    const headers = rawHeaders.map(h => h ? h.trim().toUpperCase() : '');
+
+    const result = [];
+    for (let i = 1; i < lines.length; i++) {
+      const currentLine = lines[i];
+      if (!currentLine.trim()) continue;
+
+      const values = splitCsv(currentLine);
+      const obj = {
+        _id: crypto.randomUUID(),
+        _baseName: fileName,
+        _uploadDate: new Date().toLocaleDateString()
+      };
+
+      headers.forEach((header, index) => {
+        if (header) {
+          const val = values[index] ? values[index].trim() : '';
+          obj[header] = val;
+          
+          // Heurística para detectar columnas de SALDO o MONTO
+          const isAmountCol = ['SALDO', 'MONTO', 'IMPORTE'].some(k => header.includes(k)) && !header.includes('FECHA');
+          if (isAmountCol && val) {
+            // Limpiar signos de peso, comas y convertir a número
+            const valNumeric = parseFloat(val.replace(/[^0-9.-]+/g, ""));
+            if (!isNaN(valNumeric)) {
+              obj._montoParseado = valNumeric;
+            }
+          }
+        }
+      });
+      
+      if (obj['NSS']) {
+        result.push(obj);
+      }
+    }
+    return result;
+  };
+
+  const handleFileUpload = (event) => {
+    const files = event.target.files;
+    processFiles(files);
+  };
+
+  const processFiles = (files) => {
+    if (!files || files.length === 0) return;
+
+    Array.from(files).forEach(file => {
+      if (filesLoaded.includes(file.name)) {
+        alert(`El archivo ${file.name} ya fue cargado previamente.`);
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const text = e.target.result;
+        const parsedData = parseCSV(text, file.name);
+        
+        setData(prevData => [...prevData, ...parsedData]);
+        setFilesLoaded(prevFiles => [...prevFiles, file.name]);
+      };
+      reader.readAsText(file);
+    });
+  };
+
+  const onDragOver = (e) => {
+    e.preventDefault();
+    setIsDragging(true);
+  };
+
+  const onDragLeave = (e) => {
+    e.preventDefault();
+    setIsDragging(false);
+  };
+
+  const onDrop = (e) => {
+    e.preventDefault();
+    setIsDragging(false);
+    processFiles(e.dataTransfer.files);
+  };
+
+  const requestClearData = () => {
+    setConfirmDialog({
+      isOpen: true,
+      action: 'clearAll',
+      message: '¿Estás seguro de que deseas borrar TODOS los datos acumulados en el dashboard?'
+    });
+  };
+
+  const requestRemoveBase = (fileNameToRemove) => {
+    setConfirmDialog({
+      isOpen: true,
+      action: 'removeBase',
+      payload: fileNameToRemove,
+      message: `¿Estás seguro de eliminar la base "${fileNameToRemove}"? Se quitarán todos sus registros de las métricas y gráficas.`
+    });
+  };
+
+  const handleConfirmAction = () => {
+    if (confirmDialog.action === 'clearAll') {
+      setData([]);
+      setFilesLoaded([]);
+      setSearchNss('');
+      setShowBases(false);
+      setSelectedBaseFilter('Todas');
+      clearInteractiveFilters();
+    } else if (confirmDialog.action === 'removeBase') {
+      const fileNameToRemove = confirmDialog.payload;
+      setFilesLoaded(prev => prev.filter(name => name !== fileNameToRemove));
+      setData(prev => prev.filter(row => row._baseName !== fileNameToRemove));
+      
+      if (selectedBaseFilter === fileNameToRemove) {
+        setSelectedBaseFilter('Todas');
+      }
+      
+      if (filesLoaded.length <= 1) {
+        setShowBases(false);
+      }
+    }
+    setConfirmDialog({ isOpen: false, action: null, message: '' });
+  };
+
+  const closeDialog = () => setConfirmDialog({ isOpen: false, action: null, message: '' });
+
+  const clearInteractiveFilters = () => {
+    setFilterBank(null);
+    setFilterRejectionType(null);
+    setFilterService(null);
+    setFilterAmountRange(null);
+  };
+
+  const handleRefresh = () => {
+    setIsRefreshing(true);
+    setSearchNss('');
+    clearInteractiveFilters();
+    setTimeout(() => setIsRefreshing(false), 600);
+  };
+
+
+  // ================= METRICAS Y PROCESAMIENTO DE DATOS =================
+
+  const filteredData = useMemo(() => {
+    let result = data;
+    
+    if (selectedBaseFilter !== 'Todas') {
+      result = result.filter(row => row._baseName === selectedBaseFilter);
+    }
+    
+    // Aplicar filtros interactivos de las gráficas
+    if (filterBank) result = result.filter(row => row['BANCO DEL DEPOSITO'] === filterBank);
+    if (filterRejectionType) result = result.filter(row => row['TIPO DE RECHAZO'] === filterRejectionType);
+    if (filterService) result = result.filter(row => row['TIPO DE SERVICIO'] === filterService);
+    if (filterAmountRange) result = result.filter(row => getAmountRange(row._montoParseado) === filterAmountRange);
+
+    return result;
+  }, [data, selectedBaseFilter, filterBank, filterRejectionType, filterService, filterAmountRange]);
+
+  const metrics = useMemo(() => {
+    const totalRecords = filteredData.length;
+    const uniqueNss = new Set(filteredData.map(r => r['NSS'])).size;
+    const duplicates = totalRecords - uniqueNss;
+    return { totalRecords, uniqueNss, duplicates };
+  }, [filteredData]);
+
+  // Cálculo del monto total atascado (SOLO NSS ÚNICOS)
+  const totalAmount = useMemo(() => {
+    const seenNss = new Set();
+    let sum = 0;
+    
+    filteredData.forEach(r => {
+      const nss = r['NSS'];
+      // Solo lo sumamos si tiene NSS válido y no lo hemos contado antes
+      if (nss && !seenNss.has(nss)) {
+        seenNss.add(nss);
+        sum += (r._montoParseado || 0);
+      }
+    });
+    
+    return sum;
+  }, [filteredData]);
+
+  // Agrupación de saldos por rangos (SOLO NSS ÚNICOS)
+  const amountRanges = useMemo(() => {
+    const buckets = {
+      '$0 a $1,000': 0,
+      '$1,001 a $5,000': 0,
+      '$5,001 a $10,000': 0,
+      '$10,001 a $20,000': 0,
+      '$20,001 a $50,000': 0,
+      'Más de $50,000': 0
+    };
+
+    let hasMontoData = false;
+    const seenNss = new Set();
+
+    filteredData.forEach(r => {
+      const nss = r['NSS'];
+      // Solo lo categorizamos en la gráfica si no lo hemos contado antes
+      if (nss && !seenNss.has(nss)) {
+        seenNss.add(nss);
+        const amount = r._montoParseado;
+        if (amount !== undefined && amount !== null) {
+          hasMontoData = true;
+          const rangeLabel = getAmountRange(amount);
+          if (rangeLabel && buckets[rangeLabel] !== undefined) {
+            buckets[rangeLabel]++;
+          }
+        }
+      }
+    });
+
+    return {
+      hasMontoData,
+      data: Object.entries(buckets)
+            .filter(([k, v]) => v > 0) // Solo mostrar rangos que tengan información
+            .map(([name, count]) => ({ name, count }))
+    };
+  }, [filteredData]);
+
+  const bankRejections = useMemo(() => {
+    const counts = {};
+    filteredData.forEach(r => {
+      const bank = r['BANCO DEL DEPOSITO'];
+      if (bank) counts[bank] = (counts[bank] || 0) + 1;
+    });
+    return Object.entries(counts)
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count);
+  }, [filteredData]);
+
+  const rejectionTypes = useMemo(() => {
+    const counts = {};
+    filteredData.forEach(r => {
+      const type = r['TIPO DE RECHAZO'];
+      if (type) counts[type] = (counts[type] || 0) + 1;
+    });
+    return Object.entries(counts)
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count);
+  }, [filteredData]);
+
+  const bankAndRejectionType = useMemo(() => {
+    const dataMap = {};
+    const typesSet = new Set();
+    
+    filteredData.forEach(r => {
+      const bank = r['BANCO DEL DEPOSITO'];
+      const type = r['TIPO DE RECHAZO'];
+      if (bank && type) {
+        if (!dataMap[bank]) dataMap[bank] = { bank };
+        dataMap[bank][type] = (dataMap[bank][type] || 0) + 1;
+        typesSet.add(type);
+      }
+    });
+    return {
+      chartData: Object.values(dataMap),
+      uniqueTypes: Array.from(typesSet)
+    };
+  }, [filteredData]);
+
+  const serviceTypes = useMemo(() => {
+    const counts = {};
+    filteredData.forEach(r => {
+      const service = r['TIPO DE SERVICIO'];
+      if (service) counts[service] = (counts[service] || 0) + 1;
+    });
+    return Object.entries(counts)
+      .map(([name, value]) => ({ name, value }))
+      .sort((a, b) => b.value - a.value);
+  }, [filteredData]);
+
+  const searchResults = useMemo(() => {
+    if (!searchNss || searchNss.trim() === '') return [];
+    return filteredData.filter(r => r['NSS'] && r['NSS'].includes(searchNss.trim()))
+               .sort((a, b) => new Date(b._uploadDate) - new Date(a._uploadDate));
+  }, [filteredData, searchNss]);
+
+
+  // ================= COMPONENTES VISUALES =================
+
+  const CustomTooltip = ({ active, payload, label, total, isStacked }) => {
+    if (active && payload && payload.length) {
+      // Para gráficas apiladas, sacamos el total de la barra que se está tocando
+      const localTotal = isStacked ? payload.reduce((sum, p) => sum + p.value, 0) : total;
+
+      return (
+        <div className="bg-white p-3 border border-gray-200 shadow-lg rounded-lg text-sm">
+          <p className="font-bold text-gray-800 mb-2">{label}</p>
+          {payload.map((entry, index) => {
+            const val = entry.value;
+            // Calculamos el porcentaje
+            const perc = localTotal ? ((val / localTotal) * 100).toFixed(1) : null;
+            return (
+              <p key={index} style={{ color: entry.color || entry.fill }}>
+                {entry.name}: <span className="font-bold">{val}</span>
+                {perc && <span className="text-gray-500 ml-1 font-medium">({perc}%)</span>}
+              </p>
+            );
+          })}
+          {isStacked && payload.length > 1 && (
+            <div className="mt-2 pt-2 border-t border-gray-100 text-gray-700 text-xs font-bold">
+              Total de este Banco: {localTotal}
+            </div>
+          )}
+        </div>
+      );
+    }
+    return null;
+  };
+
+  // Formateador de moneda MXN
+  const formatCurrency = (value) => {
+    return new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(value);
+  };
+
+  // Cálculos de totales para los tooltips
+  const bankTotal = bankRejections.reduce((sum, item) => sum + item.count, 0);
+  const rejectionTotal = rejectionTypes.reduce((sum, item) => sum + item.count, 0);
+  const serviceTotal = serviceTypes.reduce((sum, item) => sum + item.value, 0);
+  const amountRangeTotal = amountRanges.hasMontoData ? amountRanges.data.reduce((sum, item) => sum + item.count, 0) : 0;
+
+  return (
+    <div className="min-h-screen bg-gray-50 text-gray-800 font-sans p-4 md:p-8">
+      
+      <div className="flex flex-col md:flex-row justify-between items-center mb-8 bg-white p-6 rounded-xl shadow-sm border border-gray-100">
+        <div>
+          <h1 className="text-3xl font-extrabold text-[#00529b]">Dashboard de Gestión de Rechazos</h1>
+          <p className="text-gray-500 mt-1">Análisis de cuentas bloqueadas, límites excedidos y devoluciones.</p>
+        </div>
+        <div className="mt-4 md:mt-0 flex gap-3 w-full md:w-auto">
+          <button 
+            onClick={handleRefresh} 
+            className="flex-1 md:flex-none flex items-center justify-center gap-2 text-white bg-[#00a3e0] hover:bg-[#008cc0] px-5 py-2.5 rounded-lg transition font-semibold shadow-md"
+          >
+            <RefreshCw size={18} className={isRefreshing ? "animate-spin" : ""} /> Actualizar
+          </button>
+          <button 
+            onClick={requestClearData} 
+            className="flex-1 md:flex-none flex items-center justify-center gap-2 text-white bg-red-600 hover:bg-red-700 px-5 py-2.5 rounded-lg transition font-semibold shadow-md"
+          >
+            <Trash2 size={18} /> Limpiar Datos
+          </button>
+        </div>
+      </div>
+
+      <div 
+        className={`mb-8 border-2 border-dashed rounded-xl p-8 text-center transition-colors ${isDragging ? 'border-[#00529b] bg-blue-50' : 'border-gray-300 bg-white hover:border-[#f5c000]'}`}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+      >
+        <UploadCloud className={`mx-auto h-12 w-12 mb-4 ${isDragging ? 'text-[#00529b]' : 'text-gray-400'}`} />
+        <h3 className="text-lg font-semibold text-gray-700 mb-2">Arrastra tus archivos CSV aquí</h3>
+        <p className="text-gray-500 mb-4">Sube tus bases de rechazos. Si incluyes una columna llamada "Monto" o "Saldo", se habilitarán gráficos financieros.</p>
+        <label className="cursor-pointer bg-[#00529b] text-white px-6 py-2.5 rounded-lg hover:bg-blue-800 transition font-medium shadow-md">
+          Seleccionar Archivos
+          <input type="file" multiple accept=".csv" className="hidden" onChange={handleFileUpload} />
+        </label>
+        
+        {filesLoaded.length > 0 && (
+          <div className="mt-8 mx-auto max-w-2xl text-sm text-left bg-gray-50 p-5 rounded-lg border border-gray-200 shadow-sm">
+            <div className="flex justify-between items-center">
+              <p className="font-semibold text-gray-700 flex items-center gap-2 text-base">
+                <Database size={20} className="text-[#00529b]"/> Bases Acumuladas ({filesLoaded.length})
+              </p>
+              <button 
+                onClick={() => setShowBases(!showBases)} 
+                className="text-white bg-[#00529b] hover:bg-blue-800 px-4 py-2 rounded-md text-sm font-bold transition shadow-md flex items-center gap-2"
+              >
+                {showBases ? 'Ocultar Lista' : 'Ver Bases Cargadas'}
+              </button>
+            </div>
+            
+            {showBases && (
+              <ul className="mt-4 space-y-3">
+                {filesLoaded.map((file, idx) => (
+                  <li key={idx} className="flex justify-between items-center bg-white p-3 border border-gray-200 rounded-lg shadow-sm hover:border-blue-300 transition">
+                    <span className="font-medium text-gray-700 truncate mr-4 flex-1 text-base" title={file}>
+                      📄 {file}
+                    </span>
+                    <button 
+                      onClick={() => requestRemoveBase(file)} 
+                      className="flex items-center gap-1.5 text-red-600 hover:text-white hover:bg-red-600 px-3 py-2 rounded transition bg-red-50 text-xs font-bold border border-red-100"
+                      title="Eliminar esta base del tablero"
+                    >
+                      <X size={16} strokeWidth={3} /> Eliminar Base
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </div>
+
+      {data.length > 0 && (
+        <div className={`transition-opacity duration-500 ${isRefreshing ? 'opacity-40' : 'opacity-100'}`}>
+          
+          <div className="mb-6 flex flex-col md:flex-row items-center justify-between bg-white p-4 rounded-xl shadow-sm border border-gray-100">
+            <div className="flex items-center gap-3">
+              <Database className="text-[#00529b]" size={20} />
+              <span className="font-bold text-gray-700">Filtrar vista por Base:</span>
+            </div>
+            <select 
+              value={selectedBaseFilter} 
+              onChange={(e) => setSelectedBaseFilter(e.target.value)}
+              className="mt-3 md:mt-0 w-full md:w-auto min-w-[250px] border border-gray-300 rounded-lg px-4 py-2 focus:outline-none focus:ring-2 focus:ring-[#00529b] bg-gray-50 text-gray-700 font-medium cursor-pointer"
+            >
+              <option value="Todas">Ver todas las bases acumuladas</option>
+              {filesLoaded.map((file, idx) => (
+                <option key={idx} value={file}>{file}</option>
+              ))}
+            </select>
+          </div>
+
+          {/* INDICADORES DE FILTROS ACTIVOS */}
+          {(filterBank || filterRejectionType || filterService || filterAmountRange) && (
+            <div className="mb-6 bg-blue-50 border border-blue-200 p-4 rounded-xl shadow-sm flex flex-col md:flex-row items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-bold text-[#00529b] flex items-center gap-2">
+                  <Filter size={18} /> Filtros Activos:
+                </span>
+                
+                {filterBank && (
+                  <span className="bg-[#00529b] text-white px-3 py-1 rounded-full text-sm font-medium flex items-center gap-2 shadow-sm">
+                    Banco: {filterBank}
+                    <button onClick={() => setFilterBank(null)} className="hover:bg-blue-800 rounded-full p-0.5 ml-1 transition"><X size={14} /></button>
+                  </span>
+                )}
+                
+                {filterRejectionType && (
+                  <span className="bg-[#f5c000] text-gray-800 px-3 py-1 rounded-full text-sm font-medium flex items-center gap-2 shadow-sm">
+                    Motivo: {filterRejectionType}
+                    <button onClick={() => setFilterRejectionType(null)} className="hover:bg-yellow-600 rounded-full p-0.5 ml-1 transition"><X size={14} /></button>
+                  </span>
+                )}
+                
+                {filterService && (
+                  <span className="bg-[#6eb43f] text-white px-3 py-1 rounded-full text-sm font-medium flex items-center gap-2 shadow-sm">
+                    Servicio: {filterService}
+                    <button onClick={() => setFilterService(null)} className="hover:bg-green-700 rounded-full p-0.5 ml-1 transition"><X size={14} /></button>
+                  </span>
+                )}
+
+                {filterAmountRange && (
+                  <span className="bg-[#8a2be2] text-white px-3 py-1 rounded-full text-sm font-medium flex items-center gap-2 shadow-sm">
+                    Monto: {filterAmountRange}
+                    <button onClick={() => setFilterAmountRange(null)} className="hover:bg-purple-800 rounded-full p-0.5 ml-1 transition"><X size={14} /></button>
+                  </span>
+                )}
+              </div>
+              <button 
+                onClick={clearInteractiveFilters}
+                className="text-sm font-bold text-red-600 hover:text-red-800 underline whitespace-nowrap"
+              >
+                Limpiar filtros de gráficas
+              </button>
+            </div>
+          )}
+
+          {/* CARDS DE METRICAS - Dinámicas si hay montos o no */}
+          <div className={`grid grid-cols-1 md:grid-cols-2 ${amountRanges.hasMontoData ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} gap-6 mb-8`}>
+            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 flex items-center gap-4 border-l-4 border-l-[#00529b]">
+              <div className="bg-blue-100 p-3 rounded-full text-[#00529b]"><FileText size={24}/></div>
+              <div>
+                <p className="text-sm text-gray-500 font-semibold">Total Registros</p>
+                <h2 className="text-3xl font-bold text-gray-800">{metrics.totalRecords}</h2>
+              </div>
+            </div>
+            
+            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 flex items-center gap-4 border-l-4 border-l-[#f5c000]">
+              <div className="bg-yellow-100 p-3 rounded-full text-yellow-600"><Users size={24}/></div>
+              <div>
+                <p className="text-sm text-gray-500 font-semibold">Clientes Únicos (NSS)</p>
+                <h2 className="text-3xl font-bold text-gray-800">{metrics.uniqueNss}</h2>
+              </div>
+            </div>
+
+            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 flex items-center gap-4 border-l-4 border-l-[#e31837]">
+              <div className="bg-red-100 p-3 rounded-full text-red-600"><AlertCircle size={24}/></div>
+              <div>
+                <p className="text-sm text-gray-500 font-semibold">Casos Duplicados</p>
+                <h2 className="text-3xl font-bold text-gray-800">{metrics.duplicates}</h2>
+              </div>
+            </div>
+
+            {/* Nueva métrica condicional: Monto Total */}
+            {amountRanges.hasMontoData && (
+              <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 flex items-center gap-4 border-l-4 border-l-[#6eb43f]">
+                <div className="bg-green-100 p-3 rounded-full text-[#6eb43f]"><DollarSign size={24}/></div>
+                <div>
+                  <p className="text-sm text-gray-500 font-semibold">Total a Pagar (Rechazado)</p>
+                  <h2 className="text-2xl font-bold text-gray-800">{formatCurrency(totalAmount)}</h2>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* GRAFICOS */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 mb-8">
+            
+            {/* NUEVA GRÁFICA: Distribución de Montos */}
+            {amountRanges.hasMontoData && (
+              <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 lg:col-span-2">
+                <h3 className="text-lg font-bold text-gray-800 mb-4">Concentración de Casos por Rangos de Saldo</h3>
+                <div className="h-80 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={amountRanges.data} margin={{ top: 20, right: 30, left: 20, bottom: 20 }}>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5e7eb" />
+                      <XAxis dataKey="name" tick={{fontSize: 12}} />
+                      <YAxis />
+                      <RechartsTooltip content={<CustomTooltip total={amountRangeTotal} />} />
+                      <Bar 
+                        dataKey="count" 
+                        fill="#6eb43f" 
+                        radius={[4, 4, 0, 0]} 
+                        name="Cuentas en este rango" 
+                        onClick={(entry) => setFilterAmountRange(entry.name)}
+                        cursor="pointer"
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+            )}
+
+            {/* Banco con más rechazos */}
+            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
+              <h3 className="text-lg font-bold text-gray-800 mb-4">Rechazos Totales por Banco</h3>
+              <div className="h-80 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={bankRejections} margin={{ top: 20, right: 30, left: 20, bottom: 60 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5e7eb" />
+                    <XAxis dataKey="name" angle={-45} textAnchor="end" interval={0} tick={{fontSize: 11}} height={80} />
+                    <YAxis />
+                    <RechartsTooltip content={<CustomTooltip total={bankTotal} />} />
+                    <Bar 
+                      dataKey="count" 
+                      fill="#00529b" 
+                      radius={[4, 4, 0, 0]} 
+                      name="Total de Rechazos" 
+                      onClick={(entry) => setFilterBank(entry.name)}
+                      cursor="pointer"
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* Motivos de Rechazo General */}
+            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
+              <h3 className="text-lg font-bold text-gray-800 mb-4">Motivo de Rechazo más frecuente</h3>
+              <div className="h-80 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={rejectionTypes} layout="vertical" margin={{ top: 5, right: 30, left: 10, bottom: 5 }}>
+                    <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#e5e7eb" />
+                    <XAxis type="number" />
+                    <YAxis dataKey="name" type="category" width={150} tick={{fontSize: 10}} />
+                    <RechartsTooltip content={<CustomTooltip total={rejectionTotal} />} />
+                    <Bar 
+                      dataKey="count" 
+                      fill="#f5c000" 
+                      radius={[0, 4, 4, 0]} 
+                      name="Cantidad" 
+                      onClick={(entry) => setFilterRejectionType(entry.name)}
+                      cursor="pointer"
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* Motivos de Rechazo por Banco */}
+            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 lg:col-span-2">
+              <h3 className="text-lg font-bold text-gray-800 mb-4">Tipos de Rechazo detallado por Banco</h3>
+              <div className="h-96 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={bankAndRejectionType.chartData} margin={{ top: 20, right: 30, left: 20, bottom: 60 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5e7eb" />
+                    <XAxis dataKey="bank" angle={-15} textAnchor="end" tick={{fontSize: 12}} height={60} />
+                    <YAxis />
+                    <RechartsTooltip content={<CustomTooltip isStacked={true} />} />
+                    <Legend wrapperStyle={{ paddingTop: '20px', fontSize: '12px' }} />
+                    {bankAndRejectionType.uniqueTypes.map((type, index) => (
+                      <Bar key={type} dataKey={type} stackId="a" fill={COLORS[index % COLORS.length]} />
+                    ))}
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* Servicios Afectados */}
+            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 lg:col-span-2 flex flex-col md:flex-row items-center">
+              <div className="w-full md:w-1/3 mb-4 md:mb-0">
+                <h3 className="text-lg font-bold text-gray-800 mb-2">Servicios más afectados</h3>
+                <p className="text-sm text-gray-500">¿Qué tipo de retiro es el que presenta mayor cantidad de incidentes al momento del pago?</p>
+              </div>
+              <div className="h-64 w-full md:w-2/3">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={serviceTypes}
+                      cx="50%"
+                      cy="50%"
+                      innerRadius={60}
+                      outerRadius={100}
+                      paddingAngle={2}
+                      dataKey="value"
+                      label={({name, percent}) => `${name} (${(percent * 100).toFixed(0)}%)`}
+                      labelLine={false}
+                      onClick={(entry) => setFilterService(entry.name)}
+                      cursor="pointer"
+                    >
+                      {serviceTypes.map((entry, index) => (
+                        <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <RechartsTooltip content={<CustomTooltip total={serviceTotal} />} />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+          </div>
+
+          {/* BUSCADOR DE NSS */}
+          <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 mb-8">
+            <h3 className="text-xl font-bold text-gray-800 mb-4 flex items-center gap-2">
+              <Search className="text-[#00529b]" /> Buscador de Historial por NSS
+            </h3>
+            
+            <div className="flex gap-4 mb-6">
+              <input 
+                type="text" 
+                placeholder="Ingresa el NSS (ej. 4988101632)..." 
+                className="flex-1 border border-gray-300 rounded-lg px-4 py-3 focus:outline-none focus:ring-2 focus:ring-[#00529b]"
+                value={searchNss}
+                onChange={(e) => setSearchNss(e.target.value)}
+              />
+            </div>
+
+            {searchNss && searchResults.length > 0 && (
+              <div className="overflow-x-auto rounded-lg border border-gray-200 shadow-sm">
+                <table className="min-w-full divide-y divide-gray-200 text-sm">
+                  <thead className="bg-gray-50">
+                    <tr>
+                      <th className="px-6 py-3 text-left font-semibold text-gray-600">Base Cargada</th>
+                      <th className="px-6 py-3 text-left font-semibold text-gray-600">Nombre del Cliente</th>
+                      <th className="px-6 py-3 text-left font-semibold text-gray-600">Banco</th>
+                      <th className="px-6 py-3 text-left font-semibold text-gray-600">Motivo de Rechazo</th>
+                      <th className="px-6 py-3 text-left font-semibold text-gray-600">Vencimiento</th>
+                      {amountRanges.hasMontoData && (
+                        <th className="px-6 py-3 text-right font-semibold text-gray-600">Monto Aprox.</th>
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody className="bg-white divide-y divide-gray-200">
+                    {searchResults.map((row) => (
+                      <tr key={row._id} className="hover:bg-blue-50 transition-colors">
+                        <td className="px-6 py-4 font-medium text-[#00529b]">
+                          {row._baseName}
+                        </td>
+                        <td className="px-6 py-4 text-gray-800">
+                          {`${row['NOMBRES'] || ''} ${row['APELLIDOPATERNO'] || ''} ${row['APELLIDO MATERNO'] || ''}`.trim()}
+                        </td>
+                        <td className="px-6 py-4 text-gray-600">
+                          {row['BANCO DEL DEPOSITO']}
+                        </td>
+                        <td className="px-6 py-4">
+                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-semibold bg-red-100 text-red-800 border border-red-200">
+                            {row['TIPO DE RECHAZO']}
+                          </span>
+                        </td>
+                        <td className="px-6 py-4 text-gray-600 flex items-center gap-1 font-medium">
+                          <Calendar size={14} className="text-gray-400"/> {row['FECHA DE VENCIMIENTO DE PAGO']}
+                        </td>
+                        {amountRanges.hasMontoData && (
+                          <td className="px-6 py-4 text-right font-bold text-gray-700">
+                            {row._montoParseado !== undefined ? formatCurrency(row._montoParseado) : '-'}
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            
+            {searchNss && searchResults.length === 0 && (
+              <div className="text-center py-8 text-gray-500 bg-gray-50 rounded-lg border border-gray-200">
+                <Search className="mx-auto h-8 w-8 mb-2 text-gray-400" />
+                No se encontraron registros en la vista actual para el NSS <strong>{searchNss}</strong>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* CUSTOM MODAL PARA CONFIRMACIONES */}
+      {confirmDialog.isOpen && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4 backdrop-blur-sm">
+          <div className="bg-white rounded-xl shadow-2xl p-6 max-w-md w-full border-t-4 border-red-600">
+            <div className="flex items-center gap-3 mb-4">
+              <AlertCircle className="text-red-600" size={28} />
+              <h3 className="text-xl font-bold text-gray-800">Confirmar acción</h3>
+            </div>
+            <p className="text-gray-600 mb-8">{confirmDialog.message}</p>
+            <div className="flex justify-end gap-3">
+              <button 
+                onClick={closeDialog}
+                className="px-4 py-2 rounded-lg text-gray-600 hover:bg-gray-100 font-medium transition"
+              >
+                Cancelar
+              </button>
+              <button 
+                onClick={handleConfirmAction}
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold transition shadow-md"
+              >
+                Sí, estoy seguro
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
