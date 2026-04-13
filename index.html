@@ -1,9 +1,9 @@
 import React, { useState, useMemo } from 'react';
 import { 
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, Legend, ResponsiveContainer, 
-  PieChart, Pie, Cell 
+  PieChart, Pie, Cell, LineChart, Line
 } from 'recharts';
-import { UploadCloud, Search, Users, Database, AlertCircle, FileText, Trash2, Calendar, RefreshCw, X, DollarSign, Filter } from 'lucide-react';
+import { UploadCloud, Search, Users, Database, AlertCircle, FileText, Trash2, Calendar, RefreshCw, X, DollarSign, Filter, TrendingUp } from 'lucide-react';
 
 export default function App() {
   const [data, setData] = useState([]);
@@ -23,6 +23,24 @@ export default function App() {
   const [filterAmountRange, setFilterAmountRange] = useState(null);
 
   const COLORS = ['#00529b', '#f5c000', '#e31837', '#00a3e0', '#6eb43f', '#f47b20', '#8a2be2', '#ff1493'];
+
+  // Función para extraer la fecha del nombre del archivo (formato DDMMAAAA)
+  const extractDateFromFilename = (filename) => {
+    // Busca exactamente 8 números seguidos en el texto
+    const match = filename.match(/(\d{2})(\d{2})(\d{4})/);
+    if (match) {
+      const day = match[1];
+      const month = match[2];
+      const year = match[3];
+      return {
+        // YYYYMMDD en número para poder ordenarlo cronológicamente de menor a mayor
+        sortValue: parseInt(`${year}${month}${day}`, 10),
+        displayValue: `${day}/${month}/${year}`
+      };
+    }
+    // Si por algún motivo no encuentra fecha, lo manda al principio o final
+    return { sortValue: 0, displayValue: null };
+  };
 
   // Función auxiliar para determinar el rango de un monto
   const getAmountRange = (amount) => {
@@ -322,6 +340,41 @@ export default function App() {
       .sort((a, b) => b.value - a.value);
   }, [filteredData]);
 
+  // NUEVO: Tendencia de registros a través de las bases cargadas, ordenadas por fecha
+  const trendData = useMemo(() => {
+    if (filesLoaded.length === 0) return [];
+
+    // Ordenamos los archivos basándonos en la fecha extraída del nombre
+    const sortedFiles = [...filesLoaded].sort((a, b) => {
+      const dateA = extractDateFromFilename(a).sortValue;
+      const dateB = extractDateFromFilename(b).sortValue;
+      return dateA - dateB; // Orden ascendente (de menor a mayor)
+    });
+
+    return sortedFiles.map((fileName, index) => {
+      // Aplicamos filtros interactivos, pero NO el de selectedBaseFilter 
+      // para que siempre puedas ver la evolución completa de la métrica que filtres.
+      let fileData = data.filter(row => row._baseName === fileName);
+      if (filterBank) fileData = fileData.filter(row => row['BANCO DEL DEPOSITO'] === filterBank);
+      if (filterRejectionType) fileData = fileData.filter(row => row['TIPO DE RECHAZO'] === filterRejectionType);
+      if (filterService) fileData = fileData.filter(row => row['TIPO DE SERVICIO'] === filterService);
+      if (filterAmountRange) fileData = fileData.filter(row => getAmountRange(row._montoParseado) === filterAmountRange);
+
+      // Calculamos los NSS únicos dentro de este archivo y estos filtros
+      const uniqueNssCount = new Set(fileData.map(r => r['NSS']).filter(Boolean)).size;
+      
+      const dateInfo = extractDateFromFilename(fileName);
+      const displayName = dateInfo.displayValue ? dateInfo.displayValue : `Carga ${index + 1}`;
+
+      return {
+        name: displayName,
+        fileName: fileName,
+        "Total de Registros": fileData.length,
+        "Registros Únicos": uniqueNssCount
+      };
+    });
+  }, [data, filesLoaded, filterBank, filterRejectionType, filterService, filterAmountRange]);
+
   const searchResults = useMemo(() => {
     if (!searchNss || searchNss.trim() === '') return [];
     return filteredData.filter(r => r['NSS'] && r['NSS'].includes(searchNss.trim()))
@@ -331,14 +384,16 @@ export default function App() {
 
   // ================= COMPONENTES VISUALES =================
 
-  const CustomTooltip = ({ active, payload, label, total, isStacked }) => {
+  const CustomTooltip = ({ active, payload, label, total, isStacked, subtitleKey }) => {
     if (active && payload && payload.length) {
       // Para gráficas apiladas, sacamos el total de la barra que se está tocando
       const localTotal = isStacked ? payload.reduce((sum, p) => sum + p.value, 0) : total;
+      const sub = subtitleKey && payload[0].payload[subtitleKey];
 
       return (
         <div className="bg-white p-3 border border-gray-200 shadow-lg rounded-lg text-sm">
-          <p className="font-bold text-gray-800 mb-2">{label}</p>
+          <p className="font-bold text-gray-800 mb-1">{label}</p>
+          {sub && <p className="text-xs text-[#00a3e0] mb-2 font-semibold">📄 {sub}</p>}
           {payload.map((entry, index) => {
             const val = entry.value;
             // Calculamos el porcentaje
@@ -552,6 +607,47 @@ export default function App() {
           {/* GRAFICOS */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 mb-8">
             
+            {/* NUEVA GRÁFICA: Tendencia Histórica */}
+            {trendData.length > 0 && (
+              <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 lg:col-span-2">
+                <div className="flex items-center gap-2 mb-4">
+                  <TrendingUp className="text-[#00a3e0]" size={24} />
+                  <h3 className="text-lg font-bold text-gray-800">Tendencia de Volumen por Base Cargada</h3>
+                </div>
+                <div className="h-64 w-full">
+                  {trendData.length === 1 ? (
+                    <div className="flex h-full items-center justify-center text-gray-400 bg-gray-50 rounded-lg border border-dashed border-gray-200">
+                      Sube una segunda base para visualizar la tendencia gráfica comparativa
+                    </div>
+                  ) : (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={trendData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
+                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5e7eb" />
+                        <XAxis dataKey="name" tick={{fontSize: 12}} />
+                        <YAxis />
+                        <RechartsTooltip content={<CustomTooltip subtitleKey="fileName" />} />
+                        <Legend wrapperStyle={{ paddingTop: '10px', fontSize: '12px' }} />
+                        <Line 
+                          type="monotone" 
+                          dataKey="Total de Registros" 
+                          stroke="#00a3e0" 
+                          strokeWidth={3}
+                          activeDot={{ r: 6 }}
+                        />
+                        <Line 
+                          type="monotone" 
+                          dataKey="Registros Únicos" 
+                          stroke="#f5c000" 
+                          strokeWidth={3}
+                          activeDot={{ r: 6 }}
+                        />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* NUEVA GRÁFICA: Distribución de Montos */}
             {amountRanges.hasMontoData && (
               <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 lg:col-span-2">
